@@ -197,6 +197,8 @@ impl CorlissVerifier {
         // reqwest is built without a TLS provider of its own; this is the one
         // the rest of the binary already uses. An error means it was installed
         // already, which is fine.
+        // ring, not aws-lc-rs: classic key exchange, accepted for now. See the
+        // post-quantum note above `jsonwebtoken` in Cargo.toml.
         let _ = rustls::crypto::ring::default_provider().install_default();
 
         let client = reqwest::Client::builder()

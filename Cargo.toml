@@ -26,6 +26,16 @@ subtle = "2"
 minicbor = { version = "1", features = ["std"] }
 # Pure-Rust crypto for token checks, and ring for TLS (the provider sqlx already
 # builds), so the deploy's cold build needs no second C crypto library.
+#
+# Post-quantum: ring has no ML-KEM, so the relay's outbound TLS (DID and handle
+# lookups in src/handles.rs, and sqlx to Postgres) uses classic X25519.
+# Accepted for now (Dec 2026): it carries only public identity data, and
+# Postgres stays on the cluster's internal bridge. Revisit if the relay starts
+# sending anything private outbound. The change: rustls features
+# ["aws_lc_rs", "prefer-post-quantum"] (without the second, the hybrid group is
+# offered last), sqlx "tls-rustls-aws-lc-rs", and aws_lc_rs::default_provider()
+# in src/auth.rs and src/handles.rs. Cost: aws-lc becomes a second C library in
+# the cold build; the PDS role already builds it with the same apt packages.
 jsonwebtoken = { version = "12", features = ["rust_crypto"] }
 reqwest = { version = "0.13", default-features = false, features = [
     "rustls-no-provider",

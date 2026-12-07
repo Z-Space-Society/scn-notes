@@ -151,6 +151,8 @@ pub struct AtprotoResolver {
 impl AtprotoResolver {
     pub fn new() -> Result<Self> {
         // The TLS provider the rest of the binary uses; see `CorlissVerifier::new`.
+        // ring, not aws-lc-rs: classic key exchange, accepted for now. See the
+        // post-quantum note above `jsonwebtoken` in Cargo.toml.
         let _ = rustls::crypto::ring::default_provider().install_default();
         let client = reqwest::Client::builder()
             .timeout(REQUEST_TIMEOUT)
