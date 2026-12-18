@@ -25,7 +25,7 @@ decision first.
 
 ## Build, test, lint
 
-The toolchain is pinned in `rust-toolchain.toml` (1.98.0); `Cargo.toml` keeps
+The toolchain is pinned in `rust-toolchain.toml` (1.100.1); `Cargo.toml` keeps
 `rust-version = 1.94` for the MSRV. Use the pinned toolchain.
 
 ```sh

@@ -2,5 +2,5 @@
 # contents. An unpinned `cargo build` is the same reproducibility hole as an
 # unpinned Ansible collection version.
 [toolchain]
-channel = "1.98.0"
+channel = "1.100.1"
 components = ["rustfmt", "clippy"]
