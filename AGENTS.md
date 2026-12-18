@@ -181,8 +181,9 @@ A document schema is settled in the spec: folder documents are
 `{"@patchwork": {"type": "folder"}, "title", "docs": [...]}`; notes are
 `{"@patchwork": {"type": "file"}, "name", "extension": "md", …, "content"}`,
 where `content` is an Automerge text object. Names are one path segment, NFC,
-not empty, not `.`/`..`, no `/`, no leading dot. Paths match after NFC and case
-folding. When two entries collide, the entry whose `url` sorts lowest is the
+not empty, not `.`/`..`, no `/`, no leading dot, and none of `* " \ < > : |
+?` or a control character, which Obsidian cannot write as a file name. Paths
+match after NFC and case folding. When two entries collide, the entry whose `url` sorts lowest is the
 one the path means.
 
 ## Testing conventions

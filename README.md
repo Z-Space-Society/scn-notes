@@ -487,15 +487,47 @@ guessed between.
 | --- | --- |
 | `list_notes` | With no path, the caller's workspaces (`Private` and each `Workspaces/<name>`). With `Workspaces`, the shared ones. With a workspace or folder, what is in it. |
 | `read_note` | A note's markdown |
-| `search_notes` | Notes containing every word of a query, across every workspace, or in the workspace or folder given as `path` |
+| `search_notes` | Notes containing every word of a query, across every workspace, or in the workspace or folder given as `path`. The trash is left out unless `path` is inside it. |
 | `create_note` | A new note at a path, with any folders on the way |
 | `edit_note` | Replace one piece of a note's text with another |
 | `append_note` | Add text to the end of a note |
 | `note_history` | A note's changes, its text at an earlier version, or the diff between two versions |
+| `move_note` | Move or rename a note or folder within its workspace, with any folders on the way |
+| `trash_note` | Move a note or folder to `_TRASH/<its path>` in its workspace |
+| `delete_note` | Remove a note or folder from its workspace for good |
 
 The service is stateless: no session is issued and each request carries its
-own token, so a relay restart needs nothing from the client. There is no tool
-to delete a note.
+own token, so a relay restart needs nothing from the client.
+
+#### Names
+
+A new name, from `create_note` or `move_note`, is one path segment: not
+empty, not `.` or `..`, no leading dot, and none of `* " \ / < > : | ?` or a
+control character. Obsidian cannot write those as a file name on at least
+one system it runs on, so a note with one could never reach a member's
+devices. The refusal suggests the name with each such character made `-`.
+A name that collides with another in the folder after NFC and case folding
+is refused too.
+
+#### Trash and delete
+
+Two verbs, the same in every workspace, and any member of a shared workspace
+may use both:
+
+- **Trash** moves a note or folder to `_TRASH/<its path>` at the top of its
+  workspace. `_TRASH` is an ordinary folder: it syncs, Obsidian shows it, and
+  `move_note` out of it restores what is there. A name already taken there
+  gets ` (2)`, ` (3)`, and a name no device can write is made fileable on the
+  way in.
+- **Delete** removes the entry for good, as deleting the file in Obsidian
+  does. Deleting `_TRASH` or something in it empties the trash. The document
+  itself is kept, open to its creator alone, and only `file-unfiled` lists it.
+
+A move, trash or delete edits folder documents only; the note's document,
+its text and its history are untouched. A move across folders adds the new
+entry before removing the old one, so one cut off part way leaves the note
+at two paths, which clients resolve, rather than at none. A note cannot move
+to another workspace: a workspace admits only documents made for it.
 
 #### History
 

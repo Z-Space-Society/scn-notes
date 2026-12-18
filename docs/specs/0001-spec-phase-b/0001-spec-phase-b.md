@@ -20,7 +20,8 @@ when you are not.
 
 - Sharing a vault between members. Each vault has one owner.
 - ATProto service-auth verification. The verifier seam keeps room for it.
-- Deleting notes through MCP.
+- Deleting notes through MCP. *(2026-12-17: superseded. `move_note`,
+  `trash_note` and `delete_note` exist now; see the README and issue #38.)*
 - Renaming or deleting a vault. Vaults are created and listed only.
 - A server-side markdown exporter. The `.md` files are written by the plugin
   on each device.

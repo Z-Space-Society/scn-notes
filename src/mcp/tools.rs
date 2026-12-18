@@ -15,7 +15,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::history::History;
-use super::notes::{NoteError, Notes};
+use super::notes::{refuse, NoteError, Notes};
 use super::search;
 use crate::auth::Caller;
 use crate::authz::Authz;
@@ -94,6 +94,31 @@ pub struct AppendNote {
     path: String,
     /// The text to add. It starts on a new line.
     text: String,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct MoveNote {
+    /// Path of the note or folder to move, starting with its workspace, such
+    /// as "Private/Inbox/plan.md".
+    from: String,
+    /// Where it goes, in the same workspace: "Private/Projects/plan.md" to
+    /// move it, "Private/Inbox/Plan v2.md" to rename it. Folders on the way
+    /// that do not exist are created. A workspace cannot be changed.
+    to: String,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct TrashNote {
+    /// Path of the note or folder to put in the trash, starting with its
+    /// workspace, such as "Private/Inbox/plan.md".
+    path: String,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct DeleteNote {
+    /// Path of the note or folder to delete for good, starting with its
+    /// workspace, such as "Private/_TRASH/Inbox/plan.md".
+    path: String,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -414,6 +439,105 @@ impl NotesServer {
         };
         match appended.await {
             Ok(()) => said(format!("Appended to {path}.")),
+            Err(e) => failed(e),
+        }
+    }
+    #[tool(
+        description = "Move or rename a note or folder within its workspace. Its text and \
+                       history go with it. Fails if something is already at the new path.",
+        annotations(
+            title = "Move or rename note",
+            read_only_hint = false,
+            destructive_hint = false
+        )
+    )]
+    async fn move_note(
+        &self,
+        Parameters(args): Parameters<MoveNote>,
+        Extension(parts): Extension<Parts>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let caller = caller(&parts)?;
+        let notes = Notes {
+            authz: &self.authz,
+            caller: &caller,
+        };
+        let moved = async {
+            let from = notes.locate(&args.from).await?;
+            let to = notes.locate(&args.to).await?;
+            if from.root != to.root {
+                return refuse(format!(
+                    "{} and {} are in different workspaces; a note stays in the workspace it \
+                     was made in. To copy it, read it and create a new note there",
+                    from.workspace, to.workspace
+                ));
+            }
+            let path = notes.move_to(&from.root, &from.rest, &to.rest).await?;
+            Ok(from.full(&path))
+        };
+        match moved.await {
+            Ok(path) => said(format!("Moved to {path}.")),
+            Err(e) => failed(e),
+        }
+    }
+
+    #[tool(
+        description = "Put a note or folder in the trash: it moves to _TRASH/ at the top of its \
+                       workspace, keeping its path. Undo it with move_note. Use this to remove \
+                       something unless the member asked for it to be deleted for good.",
+        annotations(
+            title = "Move note to trash",
+            read_only_hint = false,
+            destructive_hint = false
+        )
+    )]
+    async fn trash_note(
+        &self,
+        Parameters(args): Parameters<TrashNote>,
+        Extension(parts): Extension<Parts>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let caller = caller(&parts)?;
+        let notes = Notes {
+            authz: &self.authz,
+            caller: &caller,
+        };
+        let trashed = async {
+            let at = notes.locate(&args.path).await?;
+            let path = notes.trash(&at.root, &at.rest).await?;
+            Ok(at.full(&path))
+        };
+        match trashed.await {
+            Ok(path) => said(format!(
+                "Moved to {path}. move_note from there puts it back."
+            )),
+            Err(e) => failed(e),
+        }
+    }
+
+    #[tool(
+        description = "Delete a note or folder for good, with everything in it. It cannot be \
+                       undone here. Prefer trash_note unless the member asked for a permanent \
+                       delete or to empty the trash.",
+        annotations(title = "Delete note", read_only_hint = false, destructive_hint = true)
+    )]
+    async fn delete_note(
+        &self,
+        Parameters(args): Parameters<DeleteNote>,
+        Extension(parts): Extension<Parts>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let caller = caller(&parts)?;
+        let notes = Notes {
+            authz: &self.authz,
+            caller: &caller,
+        };
+        let deleted = async {
+            let at = notes.locate(&args.path).await?;
+            let (path, inside) = notes.delete(&at.root, &at.rest).await?;
+            Ok((at.full(&path), inside))
+        };
+        match deleted.await {
+            Ok((path, 0)) => said(format!("Deleted {path}.")),
+            Ok((path, 1)) => said(format!("Deleted {path} and the note in it.")),
+            Ok((path, n)) => said(format!("Deleted {path} and the {n} notes in it.")),
             Err(e) => failed(e),
         }
     }
