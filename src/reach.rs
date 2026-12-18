@@ -233,6 +233,68 @@ pub(crate) fn add_entry(doc: &mut Automerge, entry: &Entry) -> Result<(), Autome
     Ok(())
 }
 
+/// The `docs` list of a folder document, and the index of every entry for
+/// `doc`, last first.
+fn entries_for(
+    doc: &Automerge,
+    target: &DocumentId,
+) -> Result<(automerge::ObjId, Vec<usize>), AutomergeError> {
+    let Some((automerge::Value::Object(ObjType::List), docs)) = doc.get(ROOT, "docs")? else {
+        return Err(AutomergeError::InvalidOp(ObjType::Map));
+    };
+    let mut found = Vec::new();
+    for i in (0..doc.length(&docs)).rev() {
+        let Some((automerge::Value::Object(ObjType::Map), entry)) = doc.get(&docs, i)? else {
+            continue;
+        };
+        let url = read_string(doc, &entry, "url");
+        let id = url.and_then(|url| Some(AutomergeUrl::from_str(&url).ok()?.document_id().clone()));
+        if id.as_ref() == Some(target) {
+            found.push(i);
+        }
+    }
+    Ok((docs, found))
+}
+
+/// Give the entry for `target` a new name, in one change, so no device sees
+/// it at two paths. False when the folder has no entry for it.
+pub(crate) fn rename_entry(
+    doc: &mut Automerge,
+    target: &DocumentId,
+    name: &str,
+) -> Result<bool, AutomergeError> {
+    let (docs, found) = entries_for(doc, target)?;
+    let Some(&i) = found.last() else {
+        return Ok(false);
+    };
+    let mut tx = doc.transaction();
+    let Some((automerge::Value::Object(ObjType::Map), entry)) = tx.get(&docs, i)? else {
+        return Ok(false);
+    };
+    put_string(&mut tx, &entry, "name", name)?;
+    tx.commit_with(stamped());
+    Ok(true)
+}
+
+/// Remove every entry for `target`, in case a duplicate was left by a move
+/// cut off part way. Returns how many went.
+pub(crate) fn remove_entries(
+    doc: &mut Automerge,
+    target: &DocumentId,
+) -> Result<usize, AutomergeError> {
+    let (docs, found) = entries_for(doc, target)?;
+    if found.is_empty() {
+        return Ok(0);
+    }
+    let mut tx = doc.transaction();
+    // Last first, so each index still names the entry it was found at.
+    for &i in &found {
+        tx.delete(&docs, i)?;
+    }
+    tx.commit_with(stamped());
+    Ok(found.len())
+}
+
 impl Authz {
     /// Begin indexing a workspace: now, and again whenever one of its folders
     /// changes, at most once per [`REBUILD_INTERVAL`].

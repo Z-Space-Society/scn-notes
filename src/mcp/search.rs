@@ -4,8 +4,11 @@
 //! documents the relay already holds in memory. Nothing is kept between
 //! searches, so there is no index to fall out of step: a note that was deleted
 //! is not found, and a note that moved is found at its new path.
+//!
+//! The trash is left out unless the search is inside it: a note moved there
+//! was put away, and finding it among live notes would bring it back into use.
 
-use super::notes::{Located, NoteError, Notes};
+use super::notes::{Located, NoteError, Notes, TRASH};
 
 /// The longest a line quoted in a result may be, in characters.
 const SNIPPET_CHARS: usize = 200;
@@ -63,6 +66,12 @@ fn score(path: &str, text: &str, terms: &[String]) -> Option<Hit> {
     })
 }
 
+/// Whether a path inside a workspace is the trash or something in it.
+fn in_trash(path: &str) -> bool {
+    let first = path.split('/').next().unwrap_or_default();
+    first.to_lowercase() == TRASH.to_lowercase()
+}
+
 /// The notes in scope that contain every word of the query, best first.
 /// Paths start with their workspace.
 pub async fn search(
@@ -78,8 +87,9 @@ pub async fn search(
 
     let mut hits = Vec::new();
     for scope in scopes {
+        let searching_trash = in_trash(&scope.rest);
         for found in notes.list(&scope.root, &scope.rest, true).await? {
-            if found.is_folder {
+            if found.is_folder || (!searching_trash && in_trash(&found.path)) {
                 continue;
             }
             // A note that will not load or has no text is skipped, not fatal:

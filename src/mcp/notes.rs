@@ -156,12 +156,72 @@ fn segments(path: &str) -> Result<Vec<&str>> {
     Ok(parts)
 }
 
+/// The folder at the top of each workspace that `trash_note` moves things to.
+/// An ordinary folder: it syncs, and moving something out of it restores it.
+pub const TRASH: &str = "_TRASH";
+
+/// Characters a file name cannot hold on at least one system Obsidian runs
+/// on: Windows refuses them all, and Obsidian refuses `:` on macOS, iOS and
+/// Android too. One set everywhere, so a name that syncs to one device syncs
+/// to every device.
+const UNFILEABLE: &[char] = &['*', '"', '\\', '/', '<', '>', ':', '|', '?'];
+
+fn unfileable(c: char) -> bool {
+    UNFILEABLE.contains(&c) || c.is_control()
+}
+
+/// A name with every character a file name cannot hold replaced by `-`.
+fn fileable(name: &str) -> String {
+    name.chars()
+        .map(|c| if unfileable(c) { '-' } else { c })
+        .collect()
+}
+
 /// Check a name that is about to be written, and return it in NFC.
+///
+/// A name a device cannot write as a file is refused here rather than
+/// written: the plugin can only report it, never sync it, and the member
+/// cannot reach it from Obsidian to fix it.
 fn new_name(name: &str) -> Result<String> {
     if name.starts_with('.') {
         return refuse(format!("{name:?} starts with a dot, which is not synced"));
     }
+    if let Some(c) = name.chars().find(|c| unfileable(*c)) {
+        let what = if c.is_control() {
+            "a control character".to_string()
+        } else {
+            format!("\"{c}\"")
+        };
+        return refuse(format!(
+            "{name:?} has {what}, which Obsidian cannot use in a file name; try {:?}",
+            fileable(name)
+        ));
+    }
     Ok(name.nfc().collect())
+}
+
+/// `name` within `folder`, either of which may be empty.
+fn join(folder: &str, name: &str) -> String {
+    match (folder.is_empty(), name.is_empty()) {
+        (true, _) => name.to_string(),
+        (_, true) => folder.to_string(),
+        _ => format!("{folder}/{name}"),
+    }
+}
+
+/// `path` itself, or anything under it, compared as names are.
+fn within(path: &str, folder: &str) -> bool {
+    let (path, folder) = (key(path), key(folder));
+    path == folder || path.starts_with(&format!("{folder}/"))
+}
+
+/// The `n`th name to try for something whose own name is taken: ` (2)`
+/// before a note's extension, after a folder's name.
+fn numbered(name: &str, is_folder: bool, n: usize) -> String {
+    match name.rfind('.') {
+        Some(dot) if !is_folder && dot > 0 => format!("{} ({n}){}", &name[..dot], &name[dot..]),
+        _ => format!("{name} ({n})"),
+    }
 }
 
 /// The length of a string in the units this document counts text positions in.
@@ -624,15 +684,38 @@ impl Notes<'_> {
             return refuse("a note's name ends in .md");
         }
         let file = new_name(file)?;
+        let (folder, at) = self.make_folders(root, &parts).await?;
 
+        if self.taken(&folder, &file).await? {
+            return refuse(format!(
+                "{path} already exists; use edit_note or append_note"
+            ));
+        }
+        // The note first, then its entry: an entry is never left pointing at
+        // a document that does not exist.
+        let url = self
+            .store(new_note_by(self.actor().await?, &file, content)?)
+            .await?;
+        self.link(&folder, file.clone(), NOTE, url).await?;
+
+        Ok(if at.is_empty() {
+            file
+        } else {
+            format!("{at}/{file}")
+        })
+    }
+
+    /// The folder these segments name under a workspace's root, made with
+    /// any folders on the way that are missing. Returns it and its path.
+    async fn make_folders(
+        &self,
+        root: &DocumentId,
+        parts: &[&str],
+    ) -> Result<(DocumentId, String)> {
         let mut folder = root.clone();
         let mut at = String::new();
         for part in parts {
-            at = if at.is_empty() {
-                part.to_string()
-            } else {
-                format!("{at}/{part}")
-            };
+            at = join(&at, part);
             folder = match self.child(&folder, part).await? {
                 Some(item) if item.is_folder => item.id,
                 Some(_) => return refuse(format!("{at} is a note, not a folder")),
@@ -652,24 +735,171 @@ impl Notes<'_> {
                 }
             };
         }
+        Ok((folder, at))
+    }
 
-        if self.taken(&folder, &file).await? {
+    /// The note or folder at a path, with the folder holding it and that
+    /// folder's path as the folders spell it.
+    async fn entry_at(&self, root: &DocumentId, path: &str) -> Result<(DocumentId, String, Item)> {
+        let mut parts = segments(path)?;
+        let Some(last) = parts.pop() else {
+            return refuse(
+                "give the path of a note or folder inside the workspace, not the workspace itself",
+            );
+        };
+        let nothing = || refuse(format!("nothing at {path}"));
+        let (parent, spelled) = match self.resolve(root, &parts.join("/")).await? {
+            Some((item, spelled)) if item.is_folder => (item.id, spelled),
+            _ => return nothing(),
+        };
+        match self.child(&parent, last).await? {
+            Some(item) => Ok((parent, spelled, item)),
+            None => nothing(),
+        }
+    }
+
+    /// Edit a folder document as the caller.
+    async fn change_folder<R: Send + 'static>(
+        &self,
+        folder: &DocumentId,
+        write: impl FnOnce(&mut Automerge) -> std::result::Result<R, AutomergeError> + Send + 'static,
+    ) -> Result<R> {
+        let actor = self.actor().await?;
+        Ok(self
+            .open(folder)
+            .await?
+            .with_document_async(move |doc| as_actor(doc, actor, write))
+            .await
+            .map_err(|_| anyhow::anyhow!("repo stopped"))??)
+    }
+
+    /// Move or rename a note or folder within its workspace, and return its
+    /// new path. Folders on the way that are missing are made.
+    ///
+    /// The document is untouched: only folder entries change, so its text and
+    /// history go with it. Across folders the new entry is added before the
+    /// old one goes, the order the plugin uses, so a move cut off part way
+    /// leaves the note at two paths rather than at none.
+    pub async fn move_to(&self, root: &DocumentId, from: &str, to: &str) -> Result<String> {
+        let (source, _, item) = self.entry_at(root, from).await?;
+        let mut parts = segments(to)?;
+        let Some(name) = parts.pop() else {
+            return refuse("give the new path, inside the same workspace");
+        };
+        if !item.is_folder && (!name.ends_with(".md") || name == ".md") {
+            return refuse("a note's name ends in .md");
+        }
+        let name = new_name(name)?;
+        self.move_item(root, source, &item, &parts, name).await
+    }
+
+    /// [`Notes::move_to`] with the destination already checked.
+    async fn move_item(
+        &self,
+        root: &DocumentId,
+        source: DocumentId,
+        item: &Item,
+        parts: &[&str],
+        name: String,
+    ) -> Result<String> {
+        // Everything is checked before anything is made, so a refused move
+        // leaves no new folder behind.
+        let mut at = String::new();
+        let mut existing = Some(root.clone());
+        for part in parts {
+            at = join(&at, part);
+            let Some(folder) = existing.clone() else {
+                break;
+            };
+            existing = match self.child(&folder, part).await? {
+                Some(found) if found.id == item.id => {
+                    return refuse(format!("a folder cannot move inside itself, as {at} would"));
+                }
+                Some(found) if found.is_folder => Some(found.id),
+                Some(_) => return refuse(format!("{at} is a note, not a folder")),
+                None => None,
+            };
+        }
+        let to = join(&at, &name);
+        if let Some(folder) = &existing {
+            let wanted = key(&name);
+            let clash = self.raw_entries(folder).await?.into_iter().any(|entry| {
+                key(&entry.name) == wanted && entry.doc_id().as_ref() != Some(&item.id)
+            });
+            if clash {
+                return refuse(format!("{to} already exists"));
+            }
+        }
+
+        let (destination, at) = self.make_folders(root, parts).await?;
+        let id = item.id.clone();
+        if destination == source {
+            let new = name.clone();
+            self.change_folder(&source, move |doc| reach::rename_entry(doc, &id, &new))
+                .await?;
+        } else {
+            let kind = if item.is_folder { FOLDER } else { NOTE };
+            let url = AutomergeUrl::from(&item.id).to_string();
+            self.link(&destination, name.clone(), kind, url).await?;
+            self.change_folder(&source, move |doc| reach::remove_entries(doc, &id))
+                .await?;
+        }
+        Ok(join(&at, &name))
+    }
+
+    /// Move a note or folder to `_TRASH/<its path>` in its workspace, and
+    /// return where it went. A name already taken there gets ` (2)`, ` (3)`.
+    ///
+    /// Names on the way are made fileable, so something stuck because its
+    /// name has a character a device refuses does not stay stuck in the trash.
+    pub async fn trash(&self, root: &DocumentId, path: &str) -> Result<String> {
+        let (source, parent, item) = self.entry_at(root, path).await?;
+        if within(&join(&parent, &item.name), TRASH) {
             return refuse(format!(
-                "{path} already exists; use edit_note or append_note"
+                "{path} is already in the trash; delete_note removes it for good"
             ));
         }
-        // The note first, then its entry: an entry is never left pointing at
-        // a document that does not exist.
-        let url = self
-            .store(new_note_by(self.actor().await?, &file, content)?)
-            .await?;
-        self.link(&folder, file.clone(), NOTE, url).await?;
+        let folders: Vec<String> = std::iter::once(TRASH.to_string())
+            .chain(segments(&parent)?.into_iter().map(fileable))
+            .collect();
+        let parts: Vec<&str> = folders.iter().map(String::as_str).collect();
+        let base = fileable(&item.name);
+        let mut name = base.clone();
+        for n in 2.. {
+            if self
+                .resolve(root, &join(&parts.join("/"), &name))
+                .await?
+                .is_none()
+            {
+                break;
+            }
+            name = numbered(&base, item.is_folder, n);
+        }
+        self.move_item(root, source, &item, &parts, name).await
+    }
 
-        Ok(if at.is_empty() {
-            file
+    /// Remove a note or folder from its workspace for good, and return its
+    /// path and, for a folder, how many notes went with it.
+    ///
+    /// Its entry goes, and nothing reaches the document after. The document
+    /// itself is kept, as one deleted in Obsidian is: open to its creator
+    /// alone, and only `file-unfiled` lists it.
+    pub async fn delete(&self, root: &DocumentId, path: &str) -> Result<(String, usize)> {
+        let (parent, spelled, item) = self.entry_at(root, path).await?;
+        let path = join(&spelled, &item.name);
+        let inside = if item.is_folder {
+            self.list(root, &path, true)
+                .await?
+                .iter()
+                .filter(|found| !found.is_folder)
+                .count()
         } else {
-            format!("{at}/{file}")
-        })
+            0
+        };
+        let id = item.id.clone();
+        self.change_folder(&parent, move |doc| reach::remove_entries(doc, &id))
+            .await?;
+        Ok((path, inside))
     }
 
     /// Replace `old` with `new` in a note, and return how many places changed.

@@ -1403,7 +1403,7 @@ mod tests {
         let response = rpc(Some(relay.notes_mcp_token(ALICE))).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let body: Value = response.json().await.unwrap();
-        assert_eq!(body["result"]["tools"].as_array().unwrap().len(), 7);
+        assert_eq!(body["result"]["tools"].as_array().unwrap().len(), 10);
 
         // The plugin's token is not an MCP token, and a refusal says where to
         // find the issuer.
@@ -2077,11 +2077,14 @@ mod tests {
             [
                 "append_note",
                 "create_note",
+                "delete_note",
                 "edit_note",
                 "list_notes",
+                "move_note",
                 "note_history",
                 "read_note",
-                "search_notes"
+                "search_notes",
+                "trash_note"
             ]
         );
     }
@@ -2968,5 +2971,389 @@ mod tests {
                 (bytes.len() as i64, 1)
             );
         }
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn names_a_device_cannot_write_are_refused(pool: PgPool) {
+        let relay = start(&pool).await;
+        private_workspace(&relay.base, ALICE).await;
+
+        let why = relay
+            .refused(
+                ALICE,
+                "create_note",
+                json!({ "path": "Private/Test/Meeting 9:30.md", "content": "agenda" }),
+            )
+            .await;
+        assert!(why.contains(r#"has ":""#), "{why}");
+        assert!(why.contains(r#"try "Meeting 9-30.md""#), "{why}");
+        for path in [
+            "Private/Plans?/today.md",
+            "Private/a|b.md",
+            "Private/tab\there.md",
+        ] {
+            relay
+                .refused(
+                    ALICE,
+                    "create_note",
+                    json!({ "path": path, "content": "x" }),
+                )
+                .await;
+        }
+        // Nothing was made on the way, not even the folder.
+        assert!(paths(
+            &relay
+                .ok(
+                    ALICE,
+                    "list_notes",
+                    json!({ "path": "Private", "recursive": true })
+                )
+                .await
+        )
+        .is_empty());
+
+        relay
+            .ok(
+                ALICE,
+                "create_note",
+                json!({ "path": "Private/Test/meeting.md", "content": "agenda" }),
+            )
+            .await;
+        let why = relay
+            .refused(
+                ALICE,
+                "move_note",
+                json!({ "from": "Private/Test/meeting.md", "to": "Private/Test/Meeting 9:30.md" }),
+            )
+            .await;
+        assert!(why.contains(r#"try "Meeting 9-30.md""#), "{why}");
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn a_member_moves_trashes_restores_and_deletes_notes(pool: PgPool) {
+        let relay = start(&pool).await;
+        private_workspace(&relay.base, ALICE).await;
+        for (path, content) in [
+            ("Private/Inbox/plan.md", "dig beds"),
+            ("Private/Inbox/other.md", "water"),
+        ] {
+            relay
+                .ok(
+                    ALICE,
+                    "create_note",
+                    json!({ "path": path, "content": content }),
+                )
+                .await;
+        }
+        let relay = &relay;
+        let listing = || async move {
+            paths(
+                &relay
+                    .ok(
+                        ALICE,
+                        "list_notes",
+                        json!({ "path": "Private", "recursive": true }),
+                    )
+                    .await,
+            )
+        };
+        let move_note = |from: &str, to: &str| {
+            let arguments = json!({ "from": from, "to": to });
+            async move { relay.call(ALICE, "move_note", arguments).await }
+        };
+
+        // Renamed in place, then moved into a folder that is made for it.
+        let (is_error, text) = move_note("Private/Inbox/plan.md", "Private/Inbox/Plan v2.md").await;
+        assert!(!is_error, "{text}");
+        assert_eq!(text, "Moved to Private/Inbox/Plan v2.md.");
+        let (is_error, text) =
+            move_note("Private/Inbox/Plan v2.md", "Private/Projects/Plan v2.md").await;
+        assert!(!is_error, "{text}");
+        assert_eq!(
+            relay
+                .ok(
+                    ALICE,
+                    "read_note",
+                    json!({ "path": "Private/Projects/Plan v2.md" })
+                )
+                .await,
+            "dig beds"
+        );
+        relay
+            .refused(
+                ALICE,
+                "read_note",
+                json!({ "path": "Private/Inbox/Plan v2.md" }),
+            )
+            .await;
+
+        // A taken name, in any letter case, a name a device cannot write, a
+        // folder into itself and a note's name without .md are all refused,
+        // and nothing moves.
+        let before = listing().await;
+        for (from, to, why) in [
+            (
+                "Private/Inbox/other.md",
+                "Private/Projects/plan V2.md",
+                "already exists",
+            ),
+            (
+                "Private/Inbox/other.md",
+                "Private/Inbox/a*b.md",
+                "Obsidian cannot use",
+            ),
+            (
+                "Private/Projects",
+                "Private/Projects/Sub/Projects",
+                "inside itself",
+            ),
+            (
+                "Private/Inbox/other.md",
+                "Private/Inbox/other",
+                "ends in .md",
+            ),
+            (
+                "Private/Inbox/gone.md",
+                "Private/Inbox/here.md",
+                "nothing at",
+            ),
+        ] {
+            let (is_error, text) = move_note(from, to).await;
+            assert!(is_error, "{from} -> {to}: {text}");
+            assert!(text.contains(why), "{from} -> {to}: {text}");
+        }
+        assert_eq!(listing().await, before);
+
+        // To the trash, keeping its path, and left out of search.
+        let trashed = relay
+            .ok(
+                ALICE,
+                "trash_note",
+                json!({ "path": "Private/Projects/Plan v2.md" }),
+            )
+            .await;
+        assert!(
+            trashed.starts_with("Moved to Private/_TRASH/Projects/Plan v2.md."),
+            "{trashed}"
+        );
+        let found = |arguments: Value| async move {
+            paths(&relay.ok(ALICE, "search_notes", arguments).await)
+        };
+        assert!(found(json!({ "query": "beds" })).await.is_empty());
+        assert_eq!(
+            found(json!({ "query": "beds", "path": "Private/_TRASH" })).await,
+            ["Private/_TRASH/Projects/Plan v2.md"]
+        );
+
+        // The same path trashed again is numbered.
+        relay
+            .ok(
+                ALICE,
+                "create_note",
+                json!({ "path": "Private/Projects/Plan v2.md", "content": "again" }),
+            )
+            .await;
+        let trashed = relay
+            .ok(
+                ALICE,
+                "trash_note",
+                json!({ "path": "Private/Projects/Plan v2.md" }),
+            )
+            .await;
+        assert!(
+            trashed.starts_with("Moved to Private/_TRASH/Projects/Plan v2 (2).md."),
+            "{trashed}"
+        );
+        let why = relay
+            .refused(
+                ALICE,
+                "trash_note",
+                json!({ "path": "Private/_TRASH/Projects/Plan v2.md" }),
+            )
+            .await;
+        assert!(why.contains("already in the trash"), "{why}");
+
+        // Restored with a move.
+        let (is_error, text) = move_note(
+            "Private/_TRASH/Projects/Plan v2.md",
+            "Private/Projects/Plan v2.md",
+        )
+        .await;
+        assert!(!is_error, "{text}");
+        assert_eq!(
+            relay
+                .ok(
+                    ALICE,
+                    "read_note",
+                    json!({ "path": "Private/Projects/Plan v2.md" })
+                )
+                .await,
+            "dig beds"
+        );
+
+        // Deleted for good: a note, then the trash with what is left in it.
+        assert_eq!(
+            relay
+                .ok(
+                    ALICE,
+                    "delete_note",
+                    json!({ "path": "Private/Inbox/other.md" })
+                )
+                .await,
+            "Deleted Private/Inbox/other.md."
+        );
+        assert_eq!(
+            relay
+                .ok(ALICE, "delete_note", json!({ "path": "Private/_TRASH" }))
+                .await,
+            "Deleted Private/_TRASH and the note in it."
+        );
+        relay
+            .refused(ALICE, "delete_note", json!({ "path": "Private" }))
+            .await;
+        assert_eq!(
+            listing().await,
+            [
+                "Private/Inbox",
+                "Private/Projects",
+                "Private/Projects/Plan v2.md"
+            ]
+        );
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn any_member_trashes_and_deletes_in_a_shared_workspace_and_no_one_else(pool: PgPool) {
+        let relay = start(&pool).await;
+        relay
+            .authz
+            .group_workspace(&auth::Did(ALICE.into()), "7", "Garden")
+            .await
+            .unwrap();
+        private_workspace(&relay.base, ALICE).await;
+        private_workspace(&relay.base, BOB).await;
+        let in_7 = ["7"];
+        for path in ["Workspaces/Garden/plan.md", "Workspaces/Garden/beds.md"] {
+            let (is_error, text) = relay
+                .call_in(
+                    ALICE,
+                    &in_7,
+                    "create_note",
+                    json!({ "path": path, "content": "dig" }),
+                )
+                .await;
+            assert!(!is_error, "{text}");
+        }
+        relay
+            .ok(
+                ALICE,
+                "create_note",
+                json!({ "path": "Private/secret.md", "content": "mine" }),
+            )
+            .await;
+
+        // Bob reaches Alice's notes once the index has walked the folder.
+        let mut reached = false;
+        for _ in 0..200 {
+            let (is_error, _) = relay
+                .call_in(
+                    BOB,
+                    &in_7,
+                    "read_note",
+                    json!({ "path": "Workspaces/Garden/beds.md" }),
+                )
+                .await;
+            if !is_error {
+                reached = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(reached, "Bob never reached the shared notes");
+
+        // Without the group in his token, Bob can move, trash and delete
+        // nothing there, and his Private is not Alice's.
+        for (tool, arguments) in [
+            ("trash_note", json!({ "path": "Workspaces/Garden/plan.md" })),
+            (
+                "delete_note",
+                json!({ "path": "Workspaces/Garden/plan.md" }),
+            ),
+            (
+                "move_note",
+                json!({ "from": "Workspaces/Garden/plan.md", "to": "Workspaces/Garden/x.md" }),
+            ),
+            ("delete_note", json!({ "path": "Private/secret.md" })),
+            ("trash_note", json!({ "path": "Private/secret.md" })),
+        ] {
+            relay.refused(BOB, tool, arguments).await;
+        }
+        assert_eq!(
+            relay
+                .ok(ALICE, "read_note", json!({ "path": "Private/secret.md" }))
+                .await,
+            "mine"
+        );
+
+        // A note stays in the workspace it was made in.
+        let (is_error, text) = relay
+            .call_in(
+                BOB,
+                &in_7,
+                "move_note",
+                json!({ "from": "Workspaces/Garden/plan.md", "to": "Private/plan.md" }),
+            )
+            .await;
+        assert!(is_error, "{text}");
+        assert!(text.contains("different workspaces"), "{text}");
+
+        // In the group, any member may trash Alice's note and delete it.
+        let (is_error, text) = relay
+            .call_in(
+                BOB,
+                &in_7,
+                "trash_note",
+                json!({ "path": "Workspaces/Garden/plan.md" }),
+            )
+            .await;
+        assert!(!is_error, "{text}");
+        assert!(
+            text.starts_with("Moved to Workspaces/Garden/_TRASH/plan.md."),
+            "{text}"
+        );
+        let (is_error, text) = relay
+            .call_in(
+                BOB,
+                &in_7,
+                "delete_note",
+                json!({ "path": "Workspaces/Garden/beds.md" }),
+            )
+            .await;
+        assert!(!is_error, "{text}");
+
+        // Alice sees the trash once the index has walked the folder Bob made.
+        let mut listed = Vec::new();
+        for _ in 0..200 {
+            let (is_error, text) = relay
+                .call_in(
+                    ALICE,
+                    &in_7,
+                    "list_notes",
+                    json!({ "path": "Workspaces/Garden", "recursive": true }),
+                )
+                .await;
+            assert!(!is_error, "{text}");
+            listed = paths(&text);
+            if listed.len() == 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(
+            listed,
+            [
+                "Workspaces/Garden/_TRASH",
+                "Workspaces/Garden/_TRASH/plan.md"
+            ]
+        );
     }
 }
